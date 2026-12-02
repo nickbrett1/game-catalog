@@ -118,3 +118,26 @@ def test_essentials_upkeep_is_automatic_and_refreshes_the_read_model():
         for d in graph.get(AssetKey("catalog_games")).parent_keys
     }
     assert "essentials_claim_dates" in read_model_deps
+
+
+def test_metadata_refresh_is_scheduled_and_opt_in_to_rating_sweeps():
+    """IGDB payloads are fetched once and then skipped, so ratings freeze at
+    match time (a launch-day purchase stays unrated). The monthly
+    metadata_refresh job must (a) be RUNNING without a manual start, (b) select
+    game_metadata, and (c) pass both rating sweeps to the asset — a job that
+    forgets the config is a silent no-op."""
+    from dagster import DefaultScheduleStatus
+
+    repo = definitions.get_repository_def()
+    schedules = {s.name: s for s in repo.schedule_defs}
+    schedule = schedules["metadata_refresh_schedule"]
+    assert schedule.default_status == DefaultScheduleStatus.RUNNING
+    assert schedule.cron_schedule == "0 7 1 * *"
+
+    job = definitions.get_job_def("metadata_refresh")
+    keys = {k.to_user_string() for k in job.asset_layer.selected_asset_keys}
+    assert keys == {"game_metadata"}
+
+    op_config = job.run_config["ops"]["game_metadata"]["config"]
+    assert op_config["refresh_missing_ratings"] is True
+    assert op_config["refresh_stale_days"] > 0

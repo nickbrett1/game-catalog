@@ -68,8 +68,8 @@ def _seed_game(conn, title, platform="playstation 5", psn_content_id=None, igdb_
     )
 
 
-def _ctx(db, stub):
-    return build_op_context(resources={"db_url": db, "igdb": stub})
+def _ctx(db, stub, config=None):
+    return build_op_context(resources={"db_url": db, "igdb": stub}, config=config)
 
 
 def test_igdb_search_term_strips_noise():
@@ -292,6 +292,81 @@ def test_game_metadata_paced_resumable_and_catalog_view():
     assert row is not None
     assert row["igdb_payload"] is not None
     conn.close()
+
+
+def test_game_metadata_refreshes_missing_and_stale_ratings():
+    """A payload is fetched once and then skipped, so a game matched before
+    IGDB rated it keeps a NULL rating forever and a rated one freezes at its
+    match-day score. The two opt-in sweeps (refresh_missing_ratings /
+    refresh_stale_days) are what the monthly metadata_refresh job runs."""
+    db = tempfile.mktemp(suffix=".db")
+    conn = connect(f"sqlite:///{db}")
+    init_db(conn)
+    _seed_game(conn, "Grand Theft Auto V", igdb_id=1029)
+    conn.close()
+
+    def stored_rating():
+        c = connect(f"sqlite:///{db}")
+        try:
+            row = c.execute(
+                "SELECT payload FROM game_metadata WHERE igdb_id = 1029"
+            ).fetchone()
+            return json.loads(row["payload"]).get("total_rating")
+        finally:
+            c.close()
+
+    base = {"id": 1029, "name": "Grand Theft Auto V",
+            "platforms": [{"id": 167, "name": "PlayStation 5"}]}
+    # matched at launch, before IGDB had a score
+    assets.game_metadata(_ctx(f"sqlite:///{db}", _StubIgdb(details={1029: dict(base)})))
+    assert stored_rating() is None
+
+    rated = {**base, "total_rating": 92.0}
+    # the default pass is resumable: the cached unrated payload is not revisited
+    assets.game_metadata(_ctx(f"sqlite:///{db}", _StubIgdb(details={1029: rated})))
+    assert stored_rating() is None
+
+    # ...until the sweep asks for it
+    assets.game_metadata(
+        _ctx(
+            f"sqlite:///{db}",
+            _StubIgdb(details={1029: rated}),
+            config={"refresh_missing_ratings": True},
+        )
+    )
+    assert stored_rating() == 92.0
+
+    # community score has moved on; only a stale payload is re-fetched
+    newer = {**base, "total_rating": 95.5}
+    assets.game_metadata(
+        _ctx(
+            f"sqlite:///{db}",
+            _StubIgdb(details={1029: newer}),
+            config={"refresh_stale_days": 30},
+        )
+    )
+    assert stored_rating() == 92.0  # just fetched, not stale yet
+
+    c = connect(f"sqlite:///{db}")
+    c.execute("UPDATE game_metadata SET fetched_at = datetime('now', '-120 days')")
+    c.commit()
+    c.close()
+    assets.game_metadata(
+        _ctx(
+            f"sqlite:///{db}",
+            _StubIgdb(details={1029: newer}),
+            config={"refresh_stale_days": 30},
+        )
+    )
+    assert stored_rating() == 95.5
+
+    # read models are views over game_metadata: the new score is live at once
+    assets.catalog_views(_ctx(f"sqlite:///{db}", _StubIgdb(details={1029: newer})))
+    c = connect(f"sqlite:///{db}")
+    assert c.execute(
+        "SELECT rating FROM catalog_views WHERE igdb_id = 1029"
+    ).fetchone()["rating"] == 95.5
+    c.close()
 
 
 def test_game_metadata_surfaces_time_to_beat_on_both_views():

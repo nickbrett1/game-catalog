@@ -1618,11 +1618,36 @@ def catalog_quality_repairs(context: AssetExecutionContext) -> None:
         context.log.warning(f"  repair skipped (needs review): {r}")
 
 
-@asset(deps=[dedupe_owned_games, catalog_quality_repairs], required_resource_keys={"db_url", "igdb"})
+@asset(
+    deps=[dedupe_owned_games, catalog_quality_repairs],
+    required_resource_keys={"db_url", "igdb"},
+    config_schema={
+        "refresh_missing_ratings": Field(
+            bool,
+            default_value=False,
+            description=(
+                "Also refetch cached payloads that carry no total_rating. A game "
+                "matched before IGDB rated it (a launch-day purchase) stays "
+                "unrated forever otherwise, because payloads are fetched once "
+                "and then skipped."
+            ),
+        ),
+        "refresh_stale_days": Field(
+            int,
+            default_value=0,
+            description=(
+                "Also refetch payloads last fetched more than N days ago "
+                "(0 = never). Keeps IGDB's community rating from freezing at "
+                "whatever it was when the game was first matched."
+            ),
+        ),
+    },
+)
 def game_metadata(context: AssetExecutionContext) -> None:
     """IGDB details per matched game (covers/genres/rating/release/platforms).
-    Paced, resumable (skips ids already fetched); on-demand only, not
-    scheduled.
+    Paced, resumable (skips ids already fetched); scheduled monthly by
+    metadata_refresh with `refresh_missing_ratings` + `refresh_stale_days` so
+    ratings don't freeze at match time.
 
     Backfills a generic 'playstation' owned row to the concrete PS4/PS5 when
     the matched IGDB entry is unambiguous, and records the platforms array so
@@ -1638,6 +1663,7 @@ def game_metadata(context: AssetExecutionContext) -> None:
     conn = connect(context.resources.db_url)
     init_db(conn)
     igdb = context.resources.igdb
+    config = context.op_config
     # Include ids whose stored payload lacks a platforms array (never fetched,
     # or fetched before `platforms` was requested) so the platform backfill and
     # PSVR2 flag cover rows matched before this change; likewise ids whose
@@ -1652,21 +1678,59 @@ def game_metadata(context: AssetExecutionContext) -> None:
                    AND json_type(m.payload, '$.platforms') = 'array'
                    AND json_type(m.payload, '$.time_to_beat') IS NOT NULL)"""
     ).fetchall()
+    new_ids = [r["igdb_id"] for r in rows]
+    # Ratings never change once cached: a title matched before IGDB rated it
+    # (GTA V at launch) keeps a NULL total_rating forever, and a rated game's
+    # score freezes at its match-day value. These two opt-in sweeps re-fetch
+    # already-cached payloads so ratings converge. Restricted to ids we still
+    # own so retired rows don't burn IGDB quota.
+    refresh_ids: set[int] = set()
+    if config.get("refresh_missing_ratings"):
+        refresh_ids |= {
+            r["igdb_id"]
+            for r in conn.execute(
+                """SELECT m.igdb_id FROM game_metadata m
+                   WHERE m.igdb_id IN (
+                       SELECT igdb_id FROM owned_games WHERE igdb_id IS NOT NULL)
+                     AND NOT (json_valid(m.payload)
+                              AND COALESCE(
+                                  json_extract(m.payload, '$.total_rating'), 0) > 0)"""
+            )
+        }
+    stale_days = int(config.get("refresh_stale_days") or 0)
+    if stale_days > 0:
+        refresh_ids |= {
+            r["igdb_id"]
+            for r in conn.execute(
+                """SELECT m.igdb_id FROM game_metadata m
+                   WHERE m.igdb_id IN (
+                       SELECT igdb_id FROM owned_games WHERE igdb_id IS NOT NULL)
+                     AND m.fetched_at < datetime('now', ?)""",
+                (f"-{stale_days} days",),
+            )
+        }
+    new_ids = [gid for gid in new_ids if gid not in refresh_ids]
+    targets = new_ids + sorted(refresh_ids)
     # One batched time-to-beat fetch for the whole run. Games IGDB has no TTB
     # for are absent from the map and stored as null.
-    tbt = igdb.game_time_to_beats([r["igdb_id"] for r in rows])
+    tbt = igdb.game_time_to_beats(targets)
     fetched = 0
-    for r in rows:
-        gid = r["igdb_id"]
+    refreshed = 0
+    for gid in targets:
         payload = igdb.game_details(gid)
         if not payload:
             continue
         payload["time_to_beat"] = tbt.get(gid)
+        # INSERT OR REPLACE resets fetched_at (its column default), which is
+        # the staleness clock the monthly refresh keys on.
         conn.execute(
             "INSERT OR REPLACE INTO game_metadata(igdb_id, payload) VALUES (?, ?)",
             (gid, json.dumps(payload)),
         )
-        fetched += 1
+        if gid in refresh_ids:
+            refreshed += 1
+        else:
+            fetched += 1
         plat = _backfill_platform(payload)
         if plat:
             conn.execute(
@@ -1678,7 +1742,7 @@ def game_metadata(context: AssetExecutionContext) -> None:
     conn.commit()
     checkpoint_wal(conn)
     conn.close()
-    context.log.info(f"game_metadata: fetched {fetched}")
+    context.log.info(f"game_metadata: fetched {fetched}, refreshed {refreshed}")
 
 
 # IGDB cover URLs are `//images.igdb.com/igdb/image/upload/<t_size>/<image_id>.jpg`

@@ -164,6 +164,31 @@ essentials_auto_job = define_asset_job(
     ),
 )
 
+# Metadata refresh — re-fetch cached IGDB payloads so ratings don't freeze at
+# the value they had when a game was first matched, and so a title matched
+# before IGDB rated it (a launch-day purchase like GTA V) picks its score up
+# later. Monthly is plenty: IGDB total_rating moves slowly, and the sweep costs
+# one details call per affected game (`refresh_stale_days` = 90) plus one per
+# still-unrated game. Manual launch doubles as the one-off "fill in the blanks"
+# backfill.
+metadata_refresh_job = define_asset_job(
+    "metadata_refresh",
+    selection=AssetSelection.keys("game_metadata"),
+    config={
+        "ops": {
+            "game_metadata": {
+                "config": {"refresh_missing_ratings": True, "refresh_stale_days": 90}
+            }
+        }
+    },
+)
+metadata_refresh_schedule = ScheduleDefinition(
+    job=metadata_refresh_job,
+    cron_schedule="0 7 1 * *",
+    execution_timezone="America/New_York",
+    default_status=DefaultScheduleStatus.RUNNING,
+)
+
 # Purchase-date backfill — date purchased games that lack one from their
 # receipt/email (physical + psn_api-only digitals matched to PSN receipts).
 # Also self-heals in catalog_daily. Manual/one-time; idempotent.
@@ -219,6 +244,6 @@ definitions = Definitions(
         "psn_api": psn_api_resource,
         "db_url": db_url_resource,
     },
-    jobs=[catalog_recheck_job, essentials_backfill_job, essentials_auto_job, purchase_dates_backfill_job, receipts_full_backfill_job],
-    schedules=[catalog_daily_schedule, psn_sync_schedule, essentials_auto_schedule],
+    jobs=[catalog_recheck_job, essentials_backfill_job, essentials_auto_job, metadata_refresh_job, purchase_dates_backfill_job, receipts_full_backfill_job],
+    schedules=[catalog_daily_schedule, psn_sync_schedule, essentials_auto_schedule, metadata_refresh_schedule],
 )
