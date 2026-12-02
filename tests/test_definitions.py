@@ -110,3 +110,11 @@ def test_essentials_upkeep_is_automatic_and_refreshes_the_read_model():
         for d in graph.get(AssetKey("essentials_claim_dates")).parent_keys
     }
     assert "essentials_feed" in deps
+
+    # ...and the read model rebuild must wait for the dates, otherwise the
+    # essentials_auto run publishes a games snapshot that is still undated.
+    read_model_deps = {
+        d.to_user_string()
+        for d in graph.get(AssetKey("catalog_games")).parent_keys
+    }
+    assert "essentials_claim_dates" in read_model_deps

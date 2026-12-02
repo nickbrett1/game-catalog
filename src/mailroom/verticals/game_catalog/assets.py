@@ -1807,7 +1807,16 @@ def catalog_views(context: AssetExecutionContext) -> None:
 
 
 @asset(
-    deps=[owned_games, dedupe_owned_games, catalog_quality_repairs, game_metadata],
+    deps=[
+        owned_games,
+        dedupe_owned_games,
+        catalog_quality_repairs,
+        game_metadata,
+        # Date PS+ claims BEFORE rebuilding the read model, or essentials_auto
+        # can run these in parallel and publish a games snapshot that still
+        # has the old NULL acquisition_date (one daily run behind the fix).
+        essentials_claim_dates,
+    ],
     required_resource_keys={"db_url"},
 )
 def catalog_games(context: AssetExecutionContext) -> None:
