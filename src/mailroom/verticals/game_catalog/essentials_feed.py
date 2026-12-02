@@ -12,6 +12,11 @@ Source: https://playstation.fandom.com — "List of PlayStation Plus monthly gam
 2025). We fetch the current calendar year + the next (to catch a December
 announcement that lands in January), and merge only rows not already present.
 
+Fallback: the Fandom list can lag Sony's announcements by weeks, which leaves
+the newest claims undated. When a month is still missing after the Fandom pass,
+`fetch_blog_lineup_rows` reads Sony's own "PlayStation Plus Monthly Games for
+<Month>" posts from blog.playstation.com and fills that month in.
+
 Design notes:
 - Read/parse only; the only write is INSERT OR IGNORE into `essentials_lineup`
   (mailroom remains the single writer).
@@ -24,9 +29,11 @@ Design notes:
 from __future__ import annotations
 
 import datetime as _dt
+import html as _html
 import re
 import sqlite3
 from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -34,6 +41,12 @@ import httpx
 from mailroom.verticals.game_catalog.parsers.psn import normalize_title
 
 _FANDOM_API = "https://playstation.fandom.com/api.php"
+# Fallback source for recent months. The Fandom list is community-maintained and
+# can lag Sony's announcement by weeks, which leaves the newest PS+ Essential
+# claims undated (and therefore buried by pshelf's purchase-date sort). Sony's
+# own monthly "PlayStation Plus Monthly Games for <Month>" posts are
+# authoritative and are published ~a week before the lineup goes live.
+_PS_BLOG_FEED = "https://blog.playstation.com/tag/playstation-plus/feed/"
 # Wikipedia/Wikimedia policy requires a descriptive user-agent (their client is
 # Fandom, which enforces similar policy); include contact info.
 _USER_AGENT = (
@@ -178,6 +191,135 @@ def fetch_current_lineup_rows(
     return rows
 
 
+# A title's edition suffix (and trademark symbols / curly apostrophes) must not
+# leak into the lineup's normalized_title: the store's owned row is the BASE
+# game ("Tony Hawk's Pro Skater 3 + 4"), while Sony's post says "Tony Hawk's Pro
+# Skater 3+4 – Cross-Gen Edition". Both must normalize to the same key or the
+# claim never gets dated.
+_EDITION_SUFFIX_RE = re.compile(
+    r"\s*[-\N{EN DASH}\N{EM DASH}]\s*.*\b(edition|bundle|version)\s*$",
+    re.IGNORECASE,
+)
+
+
+def lineup_title_signature(title: str) -> str:
+    """Normalize a blog heading to the same key `owned_games` uses.
+
+    Unifies curly apostrophes/dashes, drops ™/®/© and a trailing edition
+    suffix (" – Cross-Gen Edition"), and spaces around '+' ("3+4" -> "3 + 4")
+    before running the shared PSN normalizer."""
+    t = title.replace("\u2019", "'").replace("\u2018", "'")
+    t = t.replace("\u2122", "").replace("\u00ae", "").replace("\u00a9", "")
+    t = _EDITION_SUFFIX_RE.sub("", t)
+    t = re.sub(r"\s*\+\s*", " + ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return normalize_title(t)
+
+
+def _first_tuesday(year: int, month: int) -> str:
+    """ISO date of the first Tuesday of a month — the lineup's claim start."""
+    d = _dt.date(year, month, 1)
+    return (d + _dt.timedelta(days=(1 - d.weekday()) % 7)).isoformat()
+
+
+def blog_month_year(title: str, published: _dt.datetime) -> tuple[int, int] | None:
+    """(year, month_number) of the lineup a blog post announces, or None.
+
+    The post is published ~a week before the lineup starts, so a December post
+    announces January of the following year."""
+    m = re.search(
+        r"PlayStation Plus Monthly Games for "
+        r"(January|February|March|April|May|June|July|August|September|"
+        r"October|November|December)(?:\s+(\d{4}))?",
+        title,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    month_num = _MONTH_NUM[m.group(1).capitalize()]
+    if m.group(2):
+        return int(m.group(2)), month_num
+    year = published.year + (1 if month_num < published.month else 0)
+    return year, month_num
+
+
+def parse_blog_post_headings(text: str) -> list[dict[str, Any]]:
+    """Extract game headings from a monthly-games post.
+
+    Sony formats each entry as an h2/h3 heading: "Game Name | PS5, PS4".
+    Returns [{title, ps4, ps5}] with the edition suffix and platform list
+    removed from the title (the signature handles the rest)."""
+    games: list[dict[str, Any]] = []
+    for raw in re.findall(r"<h[2-4][^>]*>(.*?)</h[2-4]>", text, re.IGNORECASE | re.DOTALL):
+        heading = _html.unescape(re.sub(r"<[^>]+>", "", raw))
+        heading = re.sub(r"\s+", " ", heading).strip()
+        m = re.fullmatch(r"(.+?)\s*\|\s*(PS5|PS4)(?:\s*,\s*(PS5|PS4))?", heading, re.IGNORECASE)
+        if not m:
+            continue
+        platforms = {m.group(2).upper(), (m.group(3) or "").upper()}
+        title = _EDITION_SUFFIX_RE.sub("", m.group(1))
+        title = re.sub(r"\s+", " ", title).strip()
+        if title:
+            games.append(
+                {
+                    "title": title,
+                    "ps4": "PS4" in platforms,
+                    "ps5": "PS5" in platforms,
+                }
+            )
+    return games
+
+
+def fetch_blog_lineup_rows(
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Scrape recent monthly-games posts from the PlayStation Blog RSS feed.
+
+    Fallback for when the Fandom monthly list hasn't caught up with Sony's
+    announcements. Returns the same record shape as `fetch_current_lineup_rows`
+    plus a precomputed `normalized_title`/`source`. Best-effort: any network or
+    parse error yields [] so the Fandom path is unaffected."""
+    owns = client is None
+    c = client or httpx.Client(headers={"User-Agent": _USER_AGENT}, timeout=30)
+    rows: list[dict[str, Any]] = []
+    try:
+        feed = c.get(_PS_BLOG_FEED)
+        feed.raise_for_status()
+        for item in re.findall(r"<item>(.*?)</item>", feed.text, re.DOTALL):
+            tm = re.search(r"<title>(.*?)</title>", item, re.DOTALL)
+            lm = re.search(r"<link>(.*?)</link>", item, re.DOTALL)
+            pm = re.search(r"<pubDate>(.*?)</pubDate>", item, re.DOTALL)
+            if not (tm and lm and pm):
+                continue
+            title = _html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", tm.group(1))).strip()
+            published = parsedate_to_datetime(pm.group(1).strip())
+            month_year = blog_month_year(title, published)
+            if month_year is None:
+                continue
+            year, month_num = month_year
+            post = c.get(lm.group(1).strip())
+            post.raise_for_status()
+            added = _first_tuesday(year, month_num)
+            for game in parse_blog_post_headings(post.text):
+                rows.append(
+                    {
+                        **game,
+                        "added": added,
+                        "removed": None,
+                        "year": year,
+                        "month": added[:7],
+                        "normalized_title": lineup_title_signature(game["title"]),
+                        "source": "playstation-blog",
+                    }
+                )
+    except (httpx.HTTPError, ValueError, TypeError):
+        return []
+    finally:
+        if owns:
+            c.close()
+    return rows
+
+
 def merge_new_lineup_rows(conn: sqlite3.Connection, records: list[dict[str, Any]]) -> int:
     """Insert scraped lineup rows that aren't already present.
 
@@ -194,7 +336,8 @@ def merge_new_lineup_rows(conn: sqlite3.Connection, records: list[dict[str, Any]
         added = r["added"]
         removed = r.get("removed")
         month = added[:7]
-        normalized = normalize_title(title)
+        normalized = r.get("normalized_title") or normalize_title(title)
+        source = r.get("source") or "playstation-fandom-NA"
         platforms = []
         if r.get("ps5"):
             platforms.append("playstation 5")
@@ -205,8 +348,8 @@ def merge_new_lineup_rows(conn: sqlite3.Connection, records: list[dict[str, Any]
                 """INSERT OR IGNORE INTO essentials_lineup
                    (month, title, normalized_title, platform, available_from,
                     available_to, igdb_id, source)
-                   VALUES (?, ?, ?, ?, ?, ?, NULL, 'playstation-fandom-NA')""",
-                (month, title, normalized, platform, added, removed),
+                   VALUES (?, ?, ?, ?, ?, ?, NULL, ?)""",
+                (month, title, normalized, platform, added, removed, source),
             )
             inserted += cur.rowcount
     conn.commit()

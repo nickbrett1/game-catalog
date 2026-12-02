@@ -4,11 +4,16 @@ lineup rows into essentials_lineup idempotently (ongoing upkeep for new months).
 
 from __future__ import annotations
 
+import datetime as dt
 import tempfile
 
 from mailroom.db import connect, init_db
+from mailroom.verticals.game_catalog.essentials import enrich_psplus_claim_dates
 from mailroom.verticals.game_catalog.essentials_feed import (
+    blog_month_year,
+    lineup_title_signature,
     merge_new_lineup_rows,
+    parse_blog_post_headings,
     parse_yearly_wikitext,
 )
 
@@ -120,4 +125,104 @@ def test_merge_new_lineup_rows_idempotent_and_platform_split():
 
     # Re-merge is a no-op.
     assert merge_new_lineup_rows(conn, rows) == 0
+    conn.close()
+
+
+BLOG_POST = """
+<article>
+<h2 class="wp-block-heading"><strong>Tony Hawk&rsquo;s Pro Skater 3+4 &#8211; Cross-Gen Edition | PS5, PS4&nbsp;</strong></h2>
+<p>Shred.</p>
+<h2 class="wp-block-heading"><strong>Dragon Ball Xenoverse 2 | PS5, PS4</strong></h2>
+<h2 class="wp-block-heading"><strong>Amnesia: The Bunker | PS4</strong></h2>
+<h2>How to claim</h2>
+</article>
+"""
+
+
+def test_parse_blog_post_headings_strips_edition_suffix():
+    games = parse_blog_post_headings(BLOG_POST)
+    assert [g["title"] for g in games] == [
+        "Tony Hawk\u2019s Pro Skater 3+4",
+        "Dragon Ball Xenoverse 2",
+        "Amnesia: The Bunker",
+    ]
+    assert games[0]["ps4"] and games[0]["ps5"]
+    assert games[2]["ps4"] and not games[2]["ps5"]
+    # A non-game heading (no "| PS5/PS4") is ignored.
+    assert len(games) == 3
+
+
+def test_blog_month_year_handles_prior_month_announcement():
+    # Announced 2026-11-25 for December 2026.
+    assert blog_month_year(
+        "PlayStation Plus Monthly Games for December: Tony Hawk's Pro Skater 3+4",
+        dt.datetime(2026, 11, 25, tzinfo=dt.UTC),
+    ) == (2026, 12)
+    # Announced 2026-12-23 for January of the next year.
+    assert blog_month_year(
+        "PlayStation Plus Monthly Games for January: Something",
+        dt.datetime(2026, 12, 23, tzinfo=dt.UTC),
+    ) == (2027, 1)
+    # An explicit year wins.
+    assert blog_month_year(
+        "PlayStation Plus Monthly Games for January 2028: Something",
+        dt.datetime(2027, 12, 20, tzinfo=dt.UTC),
+    ) == (2028, 1)
+
+
+def test_lineup_title_signature_matches_owned_titles():
+    # The store's owned normalized_title is the base game; Sony's post adds an
+    # edition suffix and curly apostrophes.
+    assert (
+        lineup_title_signature("Tony Hawk\u2019s Pro Skater 3+4 \u2013 Cross-Gen Edition")
+        == "tony hawk's pro skater 3 + 4"
+    )
+    assert lineup_title_signature("DRAGON BALL XENOVERSE 2") == "dragon ball xenoverse 2"
+    assert lineup_title_signature("Amnesia: The Bunker") == "amnesia: the bunker"
+
+
+def test_blog_fallback_rows_date_a_claim_the_fandom_list_missed():
+    """Regression: the Fandom list lagged December 2026, so the three claims
+    stayed undated and pshelf buried them. The blog rows must date them."""
+    conn = connect(f"sqlite:///{tempfile.mkdtemp()}/blog.db")
+    init_db(conn)
+    conn.executemany(
+        """INSERT INTO owned_games
+           (title, normalized_title, platform, format, ownership_class, is_owned)
+           VALUES (?, ?, 'playstation 4', 'digital', 'psplus_claimed', 1)""",
+        [
+            ("Tony Hawk's\u2122 Pro Skater\u2122 3 + 4", "tony hawk's pro skater 3 + 4"),
+            ("DRAGON BALL XENOVERSE 2", "dragon ball xenoverse 2"),
+            ("Amnesia: The Bunker", "amnesia: the bunker"),
+        ],
+    )
+    conn.commit()
+
+    records = []
+    for game in parse_blog_post_headings(BLOG_POST):
+        records.append(
+            {
+                **game,
+                "added": "2026-12-01",
+                "removed": None,
+                "month": "2026-12",
+                "normalized_title": lineup_title_signature(game["title"]),
+                "source": "playstation-blog",
+            }
+        )
+    assert merge_new_lineup_rows(conn, records) == 5  # 2 + 2 + 1 platform rows
+
+    report = enrich_psplus_claim_dates(conn)
+    assert report["dated"] == 3
+    dates = [
+        r["acquisition_date"]
+        for r in conn.execute(
+            "SELECT acquisition_date FROM owned_games ORDER BY id"
+        )
+    ]
+    assert dates == ["2026-12-01", "2026-12-01", "2026-12-01"]
+    # The row learnt where it came from.
+    assert conn.execute(
+        "SELECT source FROM essentials_lineup LIMIT 1"
+    ).fetchone()["source"] == "playstation-blog"
     conn.close()

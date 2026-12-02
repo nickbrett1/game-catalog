@@ -51,6 +51,7 @@ from mailroom.verticals.game_catalog.essentials import (
     seed_essentials_lineup,
 )
 from mailroom.verticals.game_catalog.essentials_feed import (
+    fetch_blog_lineup_rows,
     fetch_current_lineup_rows,
     merge_new_lineup_rows,
 )
@@ -466,9 +467,21 @@ def essentials_feed(context: AssetExecutionContext) -> None:
     init_db(conn)
     rows = fetch_current_lineup_rows()
     added = merge_new_lineup_rows(conn, rows)
+    # Fallback for months the Fandom list hasn't caught up with. Only fill
+    # months that are still entirely absent so the two sources can't create
+    # near-duplicate rows for the same offer.
+    covered = {
+        r["month"]
+        for r in conn.execute("SELECT DISTINCT month FROM essentials_lineup")
+    }
+    blog_rows = [
+        r for r in fetch_blog_lineup_rows() if r["added"][:7] not in covered
+    ]
+    added += merge_new_lineup_rows(conn, blog_rows)
     conn.close()
     context.log.info(
         f"essentials_feed: fetched {len(rows)} lineup records from source, "
+        f"{len(blog_rows)} from the PlayStation Blog fallback, "
         f"{added} new rows merged into essentials_lineup"
     )
 
