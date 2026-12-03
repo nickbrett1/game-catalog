@@ -7,6 +7,7 @@ psn_api_owned (recurring PSN sync) and the IGDB enrichment chain
 igdb_matches → game_metadata → catalog_views.
 """
 
+import itertools
 import json
 import os
 import re
@@ -1618,24 +1619,24 @@ def catalog_quality_repairs(context: AssetExecutionContext) -> None:
         context.log.warning(f"  repair skipped (needs review): {r}")
 
 
-# IGDB's game_time_to_beats rows are community-submitted and occasionally
-# nonsense — a joke/bot submission can land in the average, so a brand-new
-# release shows up with "main story: 8165h". The longest genuinely completable
-# games are idle/incremental titles in the low hundreds of hours, so anything
-# past this is treated as junk rather than displayed.
+# IGDB's game_time_to_beats rows are community-submitted, so a joke/bot
+# submission can drag a fresh release's average into nonsense: GTA VI came back
+# as hastily 1644h / normally 8165h / completely 323h. Two rules weed that out
+# without discarding good data:
+#   - no single value over 2000h (the longest real completions are idle games
+#     and MMOs in the hundreds of hours) — only that field is dropped;
+#   - no grossly inverted trio (a later field under 75% of an earlier one),
+#     because then the submissions disagree with each other and the whole
+#     record is junk. A small inversion is normal — IGDB averages "main story"
+#     and "main + extra" over different submissions, so GTA V legitimately
+#     reads 86.0h / 85.7h / 100h.
 _MAX_TTB_SECONDS = 2000 * 3600
 _TTB_FIELDS = ("hastily", "normally", "completely")
+_TTB_INVERSION_TOLERANCE = 0.75
 
 
 def sane_time_to_beat(ttb: object) -> dict[str, int] | None:
-    """Return a TTB record that is worth showing, else None.
-
-    Rejects (a) any non-positive or absurd value (over `_MAX_TTB_SECONDS`) and
-    (b) fields that aren't ordered hastily <= normally <= completely — IGDB
-    averages can put 100% below the main story, which means the underlying
-    submissions are junk, so the whole record is dropped rather than picking
-    one number out of it.
-    """
+    """Return the time-to-beat values worth showing, else None."""
     if not isinstance(ttb, dict):
         return None
     cleaned: dict[str, int] = {}
@@ -1643,14 +1644,15 @@ def sane_time_to_beat(ttb: object) -> dict[str, int] | None:
         value = ttb.get(field)
         if value is None:
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             return None
-        if value <= 0 or value > _MAX_TTB_SECONDS:
-            return None
+        if value > _MAX_TTB_SECONDS:
+            continue  # absurd average: drop this field, keep the rest
         cleaned[field] = int(value)
-    ordered = [cleaned[f] for f in _TTB_FIELDS if f in cleaned]
-    if ordered != sorted(ordered):
-        return None
+    present = [cleaned[f] for f in _TTB_FIELDS if f in cleaned]
+    for earlier, later in itertools.pairwise(present):
+        if later < earlier * _TTB_INVERSION_TOLERANCE:
+            return None
     return cleaned or None
 
 

@@ -1152,10 +1152,15 @@ def test_game_metadata_drops_implausible_time_to_beat_and_scrubs_cached_junk():
     assert assets.sane_time_to_beat(
         {"hastily": 5918400, "normally": 29394900, "completely": 1162800}
     ) is None
-    # absurd average even when ordered
+    # absurd average: only the poisoned field is dropped, the rest survives
     assert assets.sane_time_to_beat(
         {"hastily": 3600, "normally": 29_000_000, "completely": 30_000_000}
-    ) is None
+    ) == {"hastily": 3600}
+    # a small inversion is normal (IGDB averages the fields over different
+    # submissions): GTA V is 86.0h / 85.7h / 100h and must stay
+    assert assets.sane_time_to_beat(
+        {"hastily": 309600, "normally": 308400, "completely": 360000}
+    ) == {"hastily": 309600, "normally": 308400, "completely": 360000}
     # non-positive submissions are junk, not a 0h playtime
     assert assets.sane_time_to_beat({"normally": 0}) is None
 
