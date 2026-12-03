@@ -1618,6 +1618,71 @@ def catalog_quality_repairs(context: AssetExecutionContext) -> None:
         context.log.warning(f"  repair skipped (needs review): {r}")
 
 
+# IGDB's game_time_to_beats rows are community-submitted and occasionally
+# nonsense — a joke/bot submission can land in the average, so a brand-new
+# release shows up with "main story: 8165h". The longest genuinely completable
+# games are idle/incremental titles in the low hundreds of hours, so anything
+# past this is treated as junk rather than displayed.
+_MAX_TTB_SECONDS = 2000 * 3600
+_TTB_FIELDS = ("hastily", "normally", "completely")
+
+
+def sane_time_to_beat(ttb: object) -> dict[str, int] | None:
+    """Return a TTB record that is worth showing, else None.
+
+    Rejects (a) any non-positive or absurd value (over `_MAX_TTB_SECONDS`) and
+    (b) fields that aren't ordered hastily <= normally <= completely — IGDB
+    averages can put 100% below the main story, which means the underlying
+    submissions are junk, so the whole record is dropped rather than picking
+    one number out of it.
+    """
+    if not isinstance(ttb, dict):
+        return None
+    cleaned: dict[str, int] = {}
+    for field in _TTB_FIELDS:
+        value = ttb.get(field)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if value <= 0 or value > _MAX_TTB_SECONDS:
+            return None
+        cleaned[field] = int(value)
+    ordered = [cleaned[f] for f in _TTB_FIELDS if f in cleaned]
+    if ordered != sorted(ordered):
+        return None
+    return cleaned or None
+
+
+def _sanitize_cached_time_to_beats(conn) -> int:
+    """Rewrite cached payloads whose `time_to_beat` fails `sane_time_to_beat`.
+
+    Costs no API calls, so IGDB junk that was already stored (a fresh release
+    whose community average got poisoned to thousands of hours) disappears on
+    the next run of the asset — including the daily catalog_daily pass.
+    Returns how many payloads changed.
+    """
+    changed = 0
+    for row in conn.execute("SELECT igdb_id, payload FROM game_metadata").fetchall():
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or "time_to_beat" not in payload:
+            continue
+        stored = payload["time_to_beat"]
+        sane = sane_time_to_beat(stored)
+        if sane == stored:
+            continue
+        payload["time_to_beat"] = sane
+        conn.execute(
+            "UPDATE game_metadata SET payload = ? WHERE igdb_id = ?",
+            (json.dumps(payload), row["igdb_id"]),
+        )
+        changed += 1
+    return changed
+
+
 @asset(
     deps=[dedupe_owned_games, catalog_quality_repairs],
     required_resource_keys={"db_url", "igdb"},
@@ -1658,7 +1723,10 @@ def game_metadata(context: AssetExecutionContext) -> None:
     Also fetches IGDB time-to-beat (one batched call per run, since `games`
     carries no time_to_beat field) and stores it under `time_to_beat`; the key
     is ALWAYS set (null when IGDB has no data), and its presence is the
-    "already attempted" sentinel the backfill predicate below relies on.
+    "already attempted" sentinel the backfill predicate below relies on. The
+    value goes through `sane_time_to_beat`, because IGDB's TTB rows are
+    community-submitted and a poisoned average on a fresh release reads like
+    "8165h to beat"; cached junk is scrubbed on every run.
     """
     conn = connect(context.resources.db_url)
     init_db(conn)
@@ -1711,16 +1779,32 @@ def game_metadata(context: AssetExecutionContext) -> None:
         }
     new_ids = [gid for gid in new_ids if gid not in refresh_ids]
     targets = new_ids + sorted(refresh_ids)
+    # What we currently hold, so a refresh that IGDB has no TTB data for keeps
+    # its existing (already-sane) value instead of nulling it.
+    previous_ttb: dict[int, object] = {}
+    for r in conn.execute(
+        """SELECT m.igdb_id, m.payload FROM game_metadata m
+           WHERE m.igdb_id IN (
+               SELECT igdb_id FROM owned_games WHERE igdb_id IS NOT NULL)"""
+    ):
+        try:
+            previous_ttb[r["igdb_id"]] = json.loads(r["payload"]).get("time_to_beat")
+        except (TypeError, ValueError):
+            previous_ttb[r["igdb_id"]] = None
     # One batched time-to-beat fetch for the whole run. Games IGDB has no TTB
     # for are absent from the map and stored as null.
     tbt = igdb.game_time_to_beats(targets)
     fetched = 0
     refreshed = 0
+    rejected = 0
     for gid in targets:
         payload = igdb.game_details(gid)
         if not payload:
             continue
-        payload["time_to_beat"] = tbt.get(gid)
+        raw_ttb = tbt.get(gid, previous_ttb.get(gid))
+        payload["time_to_beat"] = sane_time_to_beat(raw_ttb)
+        if raw_ttb and payload["time_to_beat"] is None:
+            rejected += 1
         # INSERT OR REPLACE resets fetched_at (its column default), which is
         # the staleness clock the monthly refresh keys on.
         conn.execute(
@@ -1739,10 +1823,15 @@ def game_metadata(context: AssetExecutionContext) -> None:
                      AND platform IN ('playstation', 'ps', NULL)""",
                 (plat, gid),
             )
+    scrubbed = _sanitize_cached_time_to_beats(conn)
     conn.commit()
     checkpoint_wal(conn)
     conn.close()
-    context.log.info(f"game_metadata: fetched {fetched}, refreshed {refreshed}")
+    context.log.info(
+        f"game_metadata: fetched {fetched}, refreshed {refreshed}, "
+        f"dropped {rejected} implausible time-to-beat records, "
+        f"scrubbed {scrubbed} cached payloads"
+    )
 
 
 # IGDB cover URLs are `//images.igdb.com/igdb/image/upload/<t_size>/<image_id>.jpg`

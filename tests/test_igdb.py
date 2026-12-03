@@ -1131,3 +1131,105 @@ def test_igdb_matches_restore_key_strips_raw_listing_noise():
     row = conn.execute("SELECT * FROM owned_games WHERE id = ?", (new,)).fetchone()
     assert row["igdb_id"] == 6044, "raw '(Downloadable Game)' suffix must still match the manual pick"
     conn.close()
+
+
+def test_game_metadata_drops_implausible_time_to_beat_and_scrubs_cached_junk():
+    """IGDB's game_time_to_beats rows are community-submitted: a fresh release
+    can average out to thousands of hours (GTA VI: 'normally' 8165h with 100%
+    *below* the main story). Display-only nonsense is worse than no number, so
+    an implausible record is dropped and cached junk is scrubbed without an
+    API call."""
+    # pure rule table
+    assert assets.sane_time_to_beat({"hastily": 25200, "normally": 72000, "completely": 180000}) == {
+        "hastily": 25200,
+        "normally": 72000,
+        "completely": 180000,
+    }
+    assert assets.sane_time_to_beat({"normally": 72000}) == {"normally": 72000}
+    assert assets.sane_time_to_beat(None) is None
+    assert assets.sane_time_to_beat({}) is None
+    # ordering violated -> whole record junk
+    assert assets.sane_time_to_beat(
+        {"hastily": 5918400, "normally": 29394900, "completely": 1162800}
+    ) is None
+    # absurd average even when ordered
+    assert assets.sane_time_to_beat(
+        {"hastily": 3600, "normally": 29_000_000, "completely": 30_000_000}
+    ) is None
+    # non-positive submissions are junk, not a 0h playtime
+    assert assets.sane_time_to_beat({"normally": 0}) is None
+
+    db = tempfile.mktemp(suffix=".db")
+    conn = connect(f"sqlite:///{db}")
+    init_db(conn)
+    _seed_game(conn, "Grand Theft Auto VI", igdb_id=52189)
+    # junk already cached by an earlier run (before the guard existed)
+    conn.execute(
+        "INSERT OR REPLACE INTO game_metadata(igdb_id, payload) VALUES (?, ?)",
+        (
+            52189,
+            json.dumps(
+                {
+                    "id": 52189,
+                    "platforms": [{"id": 167, "name": "PlayStation 5"}],
+                    "time_to_beat": {
+                        "hastily": 5918400,
+                        "normally": 29394900,
+                        "completely": 1162800,
+                    },
+                }
+            ),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    assets.game_metadata(_ctx(f"sqlite:///{db}", _StubIgdb()))
+    conn = connect(f"sqlite:///{db}")
+    payload = json.loads(
+        conn.execute("SELECT payload FROM game_metadata WHERE igdb_id = 52189").fetchone()["payload"]
+    )
+    assert payload["time_to_beat"] is None  # scrubbed, sentinel key kept
+    assert payload["platforms"]  # rest of the payload untouched
+    conn.close()
+
+
+def test_game_metadata_keeps_existing_time_to_beat_when_a_refresh_has_none():
+    """A stale-refresh run must not wipe a good cached TTB just because the
+    batched endpoint omitted the game this time."""
+    db = tempfile.mktemp(suffix=".db")
+    conn = connect(f"sqlite:///{db}")
+    init_db(conn)
+    _seed_game(conn, "God of War", igdb_id=1942)
+    conn.execute(
+        "INSERT OR REPLACE INTO game_metadata(igdb_id, payload) VALUES (?, ?)",
+        (
+            1942,
+            json.dumps(
+                {
+                    "id": 1942,
+                    "platforms": [{"id": 167, "name": "PlayStation 5"}],
+                    "total_rating": 90.0,
+                    "time_to_beat": {"hastily": 25200, "normally": 72000, "completely": 180000},
+                }
+            ),
+        ),
+    )
+    conn.execute("UPDATE game_metadata SET fetched_at = datetime('now', '-5 days')")
+    conn.commit()
+    conn.close()
+
+    assets.game_metadata(
+        _ctx(
+            f"sqlite:///{db}",
+            _StubIgdb(details={1942: {"id": 1942, "name": "God of War", "platforms": [], "total_rating": 91.0}}),
+            config={"refresh_stale_days": 1},
+        )
+    )
+    conn = connect(f"sqlite:///{db}")
+    payload = json.loads(
+        conn.execute("SELECT payload FROM game_metadata WHERE igdb_id = 1942").fetchone()["payload"]
+    )
+    assert payload["total_rating"] == 91.0  # refreshed
+    assert payload["time_to_beat"]["normally"] == 72000  # preserved
+    conn.close()
