@@ -11,7 +11,7 @@ steps:
   - label: ":hammer: Build and test (python)"
     key: build
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     plugins:
       - docker#v5.13.0:
           image: "python:3.13-slim"
@@ -31,7 +31,7 @@ steps:
       - build
     if: build.branch == "main"
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     env:
       IMAGE: ghcr.io/nickbrett1/mailroom
       CACHE_REF: ghcr.io/nickbrett1/mailroom:buildcache
