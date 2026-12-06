@@ -11,14 +11,14 @@ steps:
   - label: ":hammer: Build and test (python)"
     key: build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     plugins:
       - docker#v5.13.0:
           image: "python:3.13-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Without this, docker may resolve a multi-arch
+          # tag to linux/arm64 and run the whole step under QEMU (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
     commands:
       - python -m pip install --no-cache-dir -e ".[dev]"
@@ -31,7 +31,7 @@ steps:
       - build
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       IMAGE: ghcr.io/nickbrett1/mailroom
       CACHE_REF: ghcr.io/nickbrett1/mailroom:buildcache
